@@ -119,9 +119,9 @@ public:
    * @param seconds Time in seconds
    * @return Return ROS2 header timestamp
    */
-  static rclcpp::Time get_time_from_seconds(DataType seconds) {
+  static rclcpp::Time get_time_from_seconds(double seconds) {
 
-    // ROS2 time class has no DataType constructor
+    // Keep absolute timestamps in double even when the VIO uses float.
     // Extract compatible time from timestamp using ros1 implementation for now
     uint32_t sec, nsec;
     int64_t sec64 = static_cast<int64_t>(floor(seconds));

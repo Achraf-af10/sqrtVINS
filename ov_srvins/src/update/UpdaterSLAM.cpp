@@ -28,6 +28,7 @@
 
 
 #include "UpdaterSLAM.h"
+#include "utils/ArucoFeatureId.h"
 
 #include "UpdaterHelper.h"
 
@@ -45,10 +46,23 @@
 
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/math/distributions/chi_squared.hpp>
+#include <cmath>
+#include <limits>
 
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_srvins;
+
+namespace {
+void log_native_event(const std::shared_ptr<State> &state, size_t feature_id,
+                      const char *event) {
+  const int count = state->options.max_aruco_features;
+  if (ov_core::is_aruco_feature(feature_id, count))
+    PRINT_DEBUG("[ARUCO-NATIVE] t=%.9f tag=%zu corner=%zu feature=%zu %s\n",
+                state->timestamp, feature_id % static_cast<size_t>(count),
+                feature_id / static_cast<size_t>(count), feature_id, event);
+}
+} // namespace
 
 UpdaterSLAM::UpdaterSLAM(UpdaterOptions &options_slam,
                          UpdaterOptions &options_aruco,
@@ -103,6 +117,7 @@ void UpdaterSLAM::delayed_init(
 
     // Remove if we don't have enough
     if (ct_meas < 2) {
+      log_native_event(state, (*it0)->featid, "init_wait: fewer than 2 observations");
       (*it0)->to_delete = true;
       it0 = feature_vec.erase(it0);
     } else {
@@ -160,6 +175,8 @@ void UpdaterSLAM::delayed_init(
 
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
+      log_native_event(state, (*it1)->featid,
+                       !success_tri ? "init_rejected: triangulation" : "init_rejected: refinement");
       (*it1)->to_delete = true;
       it1 = feature_vec.erase(it1);
       continue;
@@ -175,13 +192,16 @@ void UpdaterSLAM::delayed_init(
     // Convert our feature into our current format
     UpdaterHelper::UpdaterHelperFeature feat;
     feat.featid = (*it2)->featid;
+    const bool is_aruco = ov_core::is_aruco_feature(
+        feat.featid, state->options.max_aruco_features);
+    const auto &measurement_options = is_aruco ? options_aruco_ : options_slam_;
     feat.uvs = (*it2)->uvs;
     feat.uvs_norm = (*it2)->uvs_norm;
     feat.timestamps = (*it2)->timestamps;
 
     // If we are using single inverse depth, then it is equivalent to using the
     // msckf inverse depth
-    auto feat_rep = ((int)feat.featid < state->options.max_aruco_features)
+    auto feat_rep = is_aruco
                         ? state->options.feat_rep_aruco
                         : state->options.feat_rep_slam;
     feat.feat_representation = feat_rep;
@@ -209,6 +229,7 @@ void UpdaterSLAM::delayed_init(
     bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
         state, feat, H_f, H_x, res, Hx_order);
     if (!get_jacobian_success) {
+      log_native_event(state, feat.featid, "skipped: invalid projection/Jacobian");
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -232,23 +253,19 @@ void UpdaterSLAM::delayed_init(
     }
 
     // Measurement noise matrix
-    DataType sigma_pix_inv =
-        ((int)feat.featid < state->options.max_aruco_features)
-            ? options_aruco_.sigma_pix_inv
-            : options_slam_.sigma_pix_inv;
+    const DataType sigma_pix_inv = measurement_options.sigma_pix_inv;
 
     // Try to initialize, delete new pointer if we failed
-    DataType chi2_multipler =
-        ((int)feat.featid < state->options.max_aruco_features)
-            ? options_aruco_.chi2_multipler
-            : options_slam_.chi2_multipler;
+    const DataType chi2_multipler = measurement_options.chi2_multipler;
     if (StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, res,
                                 chi2_multipler, sigma_pix_inv)) {
+      log_native_event(state, feat.featid, "init_accepted");
       state->features_SLAM.insert({(*it2)->featid, landmark});
       (*it2)->to_delete = true;
       state->erase_feat((*it2)->featid);
       it2++;
     } else {
+      log_native_event(state, feat.featid, "init_rejected: state augmentation");
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
     }
@@ -283,13 +300,16 @@ void UpdaterSLAM::delayed_init_from_MSCKF(
     // Convert our feature into our current format
     UpdaterHelper::UpdaterHelperFeature feat;
     feat.featid = (*it2)->featid;
+    const bool is_aruco = ov_core::is_aruco_feature(
+        feat.featid, state->options.max_aruco_features);
+    const auto &measurement_options = is_aruco ? options_aruco_ : options_slam_;
     feat.uvs = (*it2)->uvs;
     feat.uvs_norm = (*it2)->uvs_norm;
     feat.timestamps = (*it2)->timestamps;
 
     // If we are using single inverse depth, then it is equivalent to using the
     // msckf inverse depth
-    auto feat_rep = ((int)feat.featid < state->options.max_aruco_features)
+    auto feat_rep = is_aruco
                         ? state->options.feat_rep_aruco
                         : state->options.feat_rep_slam;
     feat.feat_representation = feat_rep;
@@ -317,6 +337,7 @@ void UpdaterSLAM::delayed_init_from_MSCKF(
     bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
         state, feat, H_f, H_x, res, Hx_order);
     if (!get_jacobian_success) {
+      log_native_event(state, feat.featid, "skipped: invalid projection/Jacobian");
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -326,10 +347,7 @@ void UpdaterSLAM::delayed_init_from_MSCKF(
     auto landmark = state->features_MSCKF.at((*it2)->featid);
 
     // Measurement noise matrix
-    DataType sigma_pix_inv =
-        ((int)feat.featid < state->options.max_aruco_features)
-            ? options_aruco_.sigma_pix_inv
-            : options_slam_.sigma_pix_inv;
+    const DataType sigma_pix_inv = measurement_options.sigma_pix_inv;
 
     StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, res, -1,
                             sigma_pix_inv);
@@ -385,15 +403,8 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
   }
   rT1 = boost::posix_time::microsec_clock::local_time();
 
-  // Calculate the max possible measurement size
-  size_t max_meas_size = 0;
-  for (size_t i = 0; i < feature_vec.size(); i++) {
-    for (const auto &pair : feature_vec.at(i)->timestamps) {
-      max_meas_size += 2 * feature_vec.at(i)->timestamps[pair.first].size();
-    }
-  }
-
   // 4. Compute linear system for each feature, nullspace project, and reject
+  size_t accepted_measurement_rows = 0;
   auto it2 = feature_vec.begin();
   while (it2 != feature_vec.end()) {
 
@@ -409,6 +420,9 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     // Convert the state landmark into our current format
     UpdaterHelper::UpdaterHelperFeature feat;
     feat.featid = (*it2)->featid;
+    const bool is_aruco = ov_core::is_aruco_feature(
+        feat.featid, state->options.max_aruco_features);
+    const auto &measurement_options = is_aruco ? options_aruco_ : options_slam_;
     feat.uvs = (*it2)->uvs;
     feat.uvs_norm = (*it2)->uvs_norm;
     feat.timestamps = (*it2)->timestamps;
@@ -440,6 +454,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     bool get_jacobian_success = UpdaterHelper::get_feature_jacobian_full(
         state, feat, H_f, H_x, res, Hx_order);
     if (!get_jacobian_success) {
+      log_native_event(state, feat.featid, "skipped: invalid projection/Jacobian");
       it2 = feature_vec.erase(it2);
       continue;
     }
@@ -468,17 +483,14 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     for (const auto &var : Hxf_order) {
       RHTr.block(var->id(), 0, var->size(), 1).noalias() +=
           H_xf.block(0, local_id, H_xf.rows(), var->size()).transpose() * res *
-          options_slam_.sigma_pix_sq_inv;
+          measurement_options.sigma_pix_sq_inv;
       local_id += var->size();
     }
     StateHelper::get_factors_for_slam_feature(state, Hxf_order, H_xf, HUT);
 
     // Cholesky here is more efficient than QR
     MatX S = HUT * HUT.transpose();
-    DataType sigma_pix_sq =
-        ((int)feat.featid < state->options.max_aruco_features)
-            ? options_aruco_.sigma_pix_sq
-            : options_slam_.sigma_pix_sq;
+    const DataType sigma_pix_sq = measurement_options.sigma_pix_sq;
     S.diagonal() += sigma_pix_sq * VecX::Ones(S.rows());
     DataType chi2 = res.dot(S.llt().solve(res));
 
@@ -495,36 +507,33 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
     }
 
     // Check if we should delete or not
-    DataType chi2_multipler =
-        ((int)feat.featid < state->options.max_aruco_features)
-            ? options_aruco_.chi2_multipler
-            : options_slam_.chi2_multipler;
-    if (chi2 > chi2_multipler * chi2_check) {
-      if ((int)feat.featid < state->options.max_aruco_features) {
-        PRINT_WARNING(YELLOW "[SLAM-UP]: rejecting aruco tag %d for chi2 "
-                             "thresh (%.3f > %.3f)\n" RESET,
-                      (int)feat.featid, chi2, chi2_multipler * chi2_check);
-      } else {
+    const DataType chi2_multipler = measurement_options.chi2_multipler;
+    const bool rejected = !std::isfinite(chi2) || chi2 > chi2_multipler * chi2_check;
+    if (is_aruco) {
+      const size_t count = static_cast<size_t>(state->options.max_aruco_features);
+      PRINT_DEBUG("[ARUCO-NATIVE] t=%.9f tag=%zu corner=%zu feature=%zu %s "
+                  "chi2=%.6g limit=%.6g rms_px=%.6g sigma_px=%.6g\n",
+                  state->timestamp, feat.featid % count, feat.featid / count,
+                  feat.featid, rejected ? "update_rejected" : "update_accepted",
+                  static_cast<double>(chi2), static_cast<double>(chi2_multipler * chi2_check),
+                  std::sqrt(res.squaredNorm() / (0.5 * res.rows())),
+                  static_cast<double>(measurement_options.sigma_pix));
+    }
+    if (rejected) {
+      if (!is_aruco) {
         landmark->update_fail_count++;
       }
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
-      max_meas_size -= 2 * (*it2)->uvs.size();
       continue;
     }
 
-    // Debug print when we are going to update the aruco tags
-    if ((int)feat.featid < state->options.max_aruco_features) {
-      PRINT_DEBUG(
-          "[SLAM-UP]: accepted aruco tag %d for chi2 thresh (%.3f < %.3f)\n",
-          (int)feat.featid, chi2, chi2_multipler * chi2_check);
-    }
-
+    accepted_measurement_rows += static_cast<size_t>(res.rows());
     it2++;
-    state->store_update_factor(HUT * options_slam_.sigma_pix_inv, RHTr);
+    state->store_update_factor(HUT * measurement_options.sigma_pix_inv, RHTr);
     if (!state->is_initialized) {
-      state->store_update_jacobians(H_xf * options_slam_.sigma_pix_inv,
-                                    res * options_slam_.sigma_pix_inv,
+      state->store_update_jacobians(H_xf * measurement_options.sigma_pix_inv,
+                                    res * measurement_options.sigma_pix_inv,
                                     Hxf_order);
     }
   }
@@ -546,7 +555,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state,
             (rT2 - rT1).total_microseconds() * 1e-6);
   PRINT_ALL("[SLAM-UP]: %.4f seconds to update (%d feats of %d size)\n",
             (rT3 - rT2).total_microseconds() * 1e-6, (int)feature_vec.size(),
-            max_meas_size);
+            static_cast<int>(accepted_measurement_rows));
   PRINT_ALL("[SLAM-UP]: %.4f seconds total\n",
             (rT3 - rT1).total_microseconds() * 1e-6);
 }
@@ -721,6 +730,28 @@ void UpdaterSLAM::perform_anchor_change(std::shared_ptr<State> state,
   landmark->anchor_clone_timestamp = new_feat.anchor_clone_timestamp;
   landmark->set_from_xyz(new_feat.p_FinA, false);
   landmark->set_from_xyz(new_feat.p_FinA_fej, true);
+
+  // A pure change of coordinates must preserve both current and FEJ global
+  // positions. Log the invariant without changing the estimator's equations.
+  if (ov_core::is_aruco_feature(landmark->featid, state->options.max_aruco_features)) {
+    const Vec3 before = R_GtoOLD.transpose() * old_feat.p_FinA + p_OLDinG;
+    const Vec3 after = R_GtoNEW.transpose() * landmark->get_xyz(false) + p_NEWinG;
+    const Vec3 before_fej = R_GtoOLD_fej.transpose() * old_feat.p_FinA_fej + p_OLDinG_fej;
+    const Vec3 after_fej = R_GtoNEW_fej.transpose() * landmark->get_xyz(true) + p_NEWinG_fej;
+    const double delta = (after - before).norm();
+    const double delta_fej = (after_fej - before_fej).norm();
+    const double tolerance = 100.0 * std::numeric_limits<DataType>::epsilon() *
+                             std::max(1.0, static_cast<double>(before.norm()));
+    const size_t count = static_cast<size_t>(state->options.max_aruco_features);
+    PRINT_DEBUG("[ARUCO-NATIVE] t=%.9f tag=%zu corner=%zu anchor_change "
+                "old=%.9f new=%.9f delta_global_m=%.9g delta_fej_m=%.9g\n",
+                state->timestamp, landmark->featid % count, landmark->featid / count,
+                old_feat.anchor_clone_timestamp, new_anchor_timestamp, delta, delta_fej);
+    if (!std::isfinite(delta) || !std::isfinite(delta_fej) ||
+        delta > tolerance || delta_fej > tolerance)
+      PRINT_WARNING("[ARUCO-NATIVE] feature=%zu anchor invariant failed (tol=%.9g m)\n",
+                    landmark->featid, tolerance);
+  }
 
   // Perform covariance propagation
   StateHelper::propagate_slam_anchor_feature(state, landmark, Phi,

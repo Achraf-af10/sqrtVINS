@@ -12,6 +12,16 @@ find_package(nav_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(image_transport REQUIRED)
 find_package(ov_core REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+
+# Generate the ID + pose interface inside this existing package (no new node).
+rosidl_generate_interfaces(${PROJECT_NAME}
+        "msg/ArucoTagPose.msg"
+        DEPENDENCIES geometry_msgs
+)
+rosidl_get_typesupport_target(aruco_typesupport_target
+        ${PROJECT_NAME} "rosidl_typesupport_cpp")
+ament_export_dependencies(rosidl_default_runtime)
 
 # Describe ROS project
 option(ENABLE_ROS "Enable or disable building with ROS (if it is found)" ON)
@@ -86,6 +96,7 @@ file(GLOB_RECURSE LIBRARY_HEADERS "src/*.h")
 add_library(ov_srvins_lib SHARED ${LIBRARY_SOURCES} ${LIBRARY_HEADERS})
 ament_target_dependencies(ov_srvins_lib ${ament_libraries})
 target_link_libraries(ov_srvins_lib ${thirdparty_libraries})
+target_link_libraries(ov_srvins_lib "${aruco_typesupport_target}")
 target_include_directories(ov_srvins_lib PUBLIC src/)
 install(TARGETS ov_srvins_lib
         LIBRARY DESTINATION lib

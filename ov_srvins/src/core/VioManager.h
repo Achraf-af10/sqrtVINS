@@ -40,6 +40,7 @@
 #include <string>
 
 #include "VioManagerOptions.h"
+#include "utils/ArucoPoseUtils.h"
 
 namespace ov_core {
 struct ImuData;
@@ -136,10 +137,20 @@ public:
   /// Returns 3d ARUCO features in the global frame
   std::vector<Vec3> get_features_ARUCO();
 
+  /// Drain the latest already-converted ArUco batch per camera, at most once.
+  /// Thread-safe: the consumer never accesses the live calibration/state.
+  std::vector<ArucoImuPoseBatch> consume_aruco_pose_batches();
+
   /// Returns 3d features used in the last update in global frame
   std::vector<Vec3> get_good_features_MSCKF() { return good_features_MSCKF; }
 
 protected:
+  /// Called on the estimator thread immediately after native ArUco tracking.
+  void collect_aruco_pose_batches();
+
+  std::mutex aruco_pose_batches_mutex;
+  std::map<size_t, ArucoImuPoseBatch> pending_aruco_pose_batches;
+
   /**
    * @brief Given a new set of camera images, this will track them.
    *

@@ -28,6 +28,7 @@
 
 
 #include "VioManager.h"
+#include "utils/ArucoFeatureId.h"
 
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
@@ -153,7 +154,8 @@ VioManager::VioManager(VioManagerOptions &params_)
   if (params.use_aruco) {
     trackARUCO = std::shared_ptr<TrackBase>(new TrackAruco(
         state->cam_intrinsics_cameras, state->options.max_aruco_features,
-        params.use_stereo, params.histogram_method, params.downsize_aruco));
+        params.use_stereo, params.histogram_method, params.downsize_aruco,
+        params.aruco_pose_options, params.aruco_native_refine));
   }
 
   // Initialize our state propagator
@@ -241,6 +243,8 @@ void VioManager::track_image_and_update(
   // binocular!
   if (is_initialized_vio && trackARUCO != nullptr) {
     trackARUCO->feed_new_camera(message);
+    // Freeze calibration/time offset on this thread, before the filter update.
+    collect_aruco_pose_batches();
   }
   rT2 = boost::posix_time::microsec_clock::local_time();
 
@@ -279,6 +283,46 @@ void VioManager::track_image_and_update(
 
   // Call on our propagate and update function
   do_feature_propagate_update(message);
+}
+
+std::vector<ArucoImuPoseBatch> VioManager::consume_aruco_pose_batches() {
+  std::lock_guard<std::mutex> lock(aruco_pose_batches_mutex);
+  std::vector<ArucoImuPoseBatch> batches;
+  batches.reserve(pending_aruco_pose_batches.size());
+  for (auto &item : pending_aruco_pose_batches)
+    batches.push_back(std::move(item.second));
+  pending_aruco_pose_batches.clear();
+  return batches;
+}
+
+void VioManager::collect_aruco_pose_batches() {
+  const auto tracker = std::dynamic_pointer_cast<ov_core::TrackAruco>(trackARUCO);
+  if (!tracker)
+    return;
+  auto raw_batches = tracker->consume_pose_batches();
+  for (const auto &raw : raw_batches) {
+    ArucoImuPoseBatch converted;
+    converted.camera_id = raw.camera_id;
+    converted.camera_timestamp = raw.timestamp;
+    const auto calibration = state->calib_IMUtoCAM.find(raw.camera_id);
+    if (calibration != state->calib_IMUtoCAM.end()) {
+      // PoseJPL::Rot/pos contain R_ItoC and p_IinC; do not copy its quaternion
+      // directly into a camera-to-IMU composition.
+      const Eigen::Matrix3d R_ItoC = calibration->second->Rot().cast<double>();
+      const Eigen::Vector3d p_IinC = calibration->second->pos().cast<double>();
+      const double dt = static_cast<double>(state->calib_dt_CAMtoIMU->value()(0));
+      for (const auto &observation : raw.poses) {
+        ArucoImuPose result;
+        if (aruco_pose_camera_to_imu(observation, R_ItoC, p_IinC, dt, result))
+          converted.poses.push_back(std::move(result));
+      }
+    } else {
+      PRINT_WARNING("[ARUCO-POSE] missing calibration for camera %zu\n",
+                    raw.camera_id);
+    }
+    std::lock_guard<std::mutex> lock(aruco_pose_batches_mutex);
+    pending_aruco_pose_batches[raw.camera_id] = std::move(converted);
+  }
 }
 
 void VioManager::feed_measurement_simulation(
@@ -526,7 +570,7 @@ void VioManager::do_feature_propagate_update(
   int curr_aruco_tags = 0;
   auto it0 = state->features_SLAM.begin();
   while (it0 != state->features_SLAM.end()) {
-    if ((int)(*it0).second->featid <= 4 * state->options.max_aruco_features)
+    if (ov_core::is_aruco_feature((*it0).second->featid, state->options.max_aruco_features))
       curr_aruco_tags++;
     it0++;
   }
@@ -1018,7 +1062,7 @@ cv::Mat VioManager::get_historical_viz_image() {
 std::vector<Vec3> VioManager::get_features_SLAM() {
   std::vector<Vec3> slam_feats;
   for (auto &f : state->features_SLAM) {
-    if ((int)f.first <= 4 * state->options.max_aruco_features)
+    if (ov_core::is_aruco_feature(f.first, state->options.max_aruco_features))
       continue;
     if (ov_type::LandmarkRepresentation::is_relative_representation(
             f.second->feat_representation)) {
@@ -1040,7 +1084,7 @@ std::vector<Vec3> VioManager::get_features_SLAM() {
 std::vector<Vec3> VioManager::get_features_ARUCO() {
   std::vector<Vec3> aruco_feats;
   for (auto &f : state->features_SLAM) {
-    if ((int)f.first > 4 * state->options.max_aruco_features)
+    if (!ov_core::is_aruco_feature(f.first, state->options.max_aruco_features))
       continue;
     if (ov_type::LandmarkRepresentation::is_relative_representation(
             f.second->feat_representation)) {

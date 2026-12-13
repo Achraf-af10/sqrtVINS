@@ -28,6 +28,7 @@
 
 
 #include "ROS2Visualizer.h"
+#include <cstdio>
 
 #include "core/VioManager.h"
 #include "ros/ROSVisualizerHelper.h"
@@ -48,6 +49,12 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node,
                                std::shared_ptr<Simulator> sim)
     : _node(node), _app(app), _sim(sim), thread_update_running(false) {
 
+  // Opt-in benchmark only: a bounded RAM buffer, drained once per second.
+  if (queue_probe.enabled()) {
+    queue_probe_timer = _node->create_wall_timer(
+        std::chrono::seconds(1), [this] { queue_probe.flush(); });
+  }
+
   // Setup our transform broadcaster
   mTfBr = std::make_shared<tf2_ros::TransformBroadcaster>(node);
 
@@ -63,6 +70,11 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node,
   PRINT_DEBUG("Publishing: %s\n", pub_odomimu->get_topic_name());
   pub_pathimu = node->create_publisher<nav_msgs::msg::Path>("pathimu", 2);
   PRINT_DEBUG("Publishing: %s\n", pub_pathimu->get_topic_name());
+
+  // Volatile observations: no old tag pose is replayed to a new subscriber.
+  pub_aruco_tag_pose = node->create_publisher<ov_srvins::msg::ArucoTagPose>(
+      "aruco/tag_pose", rclcpp::QoS(50).reliable().durability_volatile());
+  PRINT_DEBUG("Publishing: %s\n", pub_aruco_tag_pose->get_topic_name());
 
   // 3D points publishing
   pub_points_msckf =
@@ -163,6 +175,33 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node,
     }
   }
 
+  // Opt-in A/B switch. Default A keeps the legacy thread-per-update dispatcher.
+  const char *worker_mode = std::getenv("SQRTVINS_PERSISTENT_WORKER");
+  const std::string worker_setting = worker_mode ? worker_mode : "0";
+  if (worker_setting != "0" && worker_setting != "1")
+    throw std::runtime_error("SQRTVINS_PERSISTENT_WORKER must be 0 or 1");
+  if (worker_setting == "1") {
+    if (!_app->get_params().use_multi_threading_subs)
+      throw std::runtime_error("Persistent camera worker requires multi_threading_subs");
+    camera_update_worker.reset(new CameraUpdateWorker(
+        [this](double stamp) { process_camera_queue(stamp); }));
+  }
+  PRINT_INFO("[CAMERA-WORKER] mode=%s\n",
+             camera_update_worker ? "persistent" : "legacy");
+
+  const char *lock_mode = std::getenv("SQRTVINS_SHORT_QUEUE_LOCK");
+  const std::string lock_setting = lock_mode ? lock_mode : "0";
+  if (lock_setting != "0" && lock_setting != "1")
+    throw std::runtime_error("SQRTVINS_SHORT_QUEUE_LOCK must be 0 or 1");
+  short_camera_queue_lock = (lock_setting == "1");
+  if (short_camera_queue_lock &&
+      (!camera_update_worker || !_app->get_params().use_stereo ||
+       _app->get_params().state_options.num_cameras != 2))
+    throw std::runtime_error("Short queue lock requires persistent worker and two-camera stereo");
+  PRINT_INFO("[CAMERA-QUEUE] lock=%s\n",
+             short_camera_queue_lock ? "short" : "long");
+  std::fflush(stdout); // Make startup mode checks reliable before replay begins.
+
   // Start thread for the image publishing
   if (_app->get_params().use_multi_threading_pubs) {
     std::thread thread([&] {
@@ -174,6 +213,10 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node,
     });
     thread.detach();
   }
+}
+
+ROS2Visualizer::~ROS2Visualizer() {
+  if (camera_update_worker) camera_update_worker->stop();
 }
 
 void ROS2Visualizer::setup_subscribers(
@@ -261,6 +304,10 @@ void ROS2Visualizer::setup_subscribers(
 }
 
 void ROS2Visualizer::visualize() {
+
+  // Tag timestamps belong to the images. Drain even if the filter timestamp
+  // did not change (e.g. an early return from an update); never publish twice.
+  publish_aruco_poses();
 
   // Return if we have already visualized
   if (last_visualization_timestamp == _app->get_state()->timestamp &&
@@ -384,7 +431,7 @@ void ROS2Visualizer::visualize_odometry(double timestamp) {
   geometry_msgs::msg::TransformStamped trans =
       ROSVisualizerHelper::get_stamped_transform_from_pose(_node, odom_pose,
                                                            false);
-  trans.header.stamp = _node->now();
+  trans.header.stamp = ROSVisualizerHelper::get_time_from_seconds(timestamp);
   trans.header.frame_id = "global";
   trans.child_frame_id = "imu";
   if (publish_global2imu_tf) {
@@ -406,6 +453,8 @@ void ROS2Visualizer::visualize_odometry(double timestamp) {
 }
 
 void ROS2Visualizer::visualize_final() {
+  // Called after the executor stops: finish the worker before final state reads.
+  if (camera_update_worker) camera_update_worker->stop();
 
   // Final time offset value
   if (_app->get_state()->options.do_calib_camera_timeoffset) {
@@ -485,6 +534,13 @@ void ROS2Visualizer::callback_inertial(
   _app->feed_measurement_imu(message);
   visualize_odometry(message.timestamp);
 
+  // The same IMU-triggered update, dispatched through a reusable thread in B.
+  // This occurs AFTER feeding the IMU sample and publishing propagated odometry.
+  if (camera_update_worker) {
+    camera_update_worker->try_submit(message.timestamp);
+    return;
+  }
+
   // If the processing queue is currently active / running just return so we can
   // keep getting measurements Otherwise create a second thread to do our update
   // in an async manor The visualization of the state, images, and features will
@@ -492,45 +548,9 @@ void ROS2Visualizer::callback_inertial(
   if (thread_update_running)
     return;
   thread_update_running = true;
-  std::thread thread([&] {
-    // Lock on the queue (prevents new images from appending)
-    std::lock_guard<std::mutex> lck(camera_queue_mtx);
-
-    // Count how many unique image streams
-    std::map<int, bool> unique_cam_ids;
-    for (const auto &cam_msg : camera_queue) {
-      unique_cam_ids[cam_msg.sensor_ids.at(0)] = true;
-    }
-
-    // If we do not have enough unique cameras then we need to wait
-    // We should wait till we have one of each camera to ensure we propagate in
-    // the correct order
-    auto params = _app->get_params();
-    size_t num_unique_cameras = (params.state_options.num_cameras == 2)
-                                    ? 1
-                                    : params.state_options.num_cameras;
-    if (unique_cam_ids.size() == num_unique_cameras) {
-
-      // Loop through our queue and see if we are able to process any of our
-      // camera measurements We are able to process if we have at least one IMU
-      // measurement greater than the camera time
-      double timestamp_imu_inC =
-          message.timestamp - _app->get_state()->calib_dt_CAMtoIMU->value()(0);
-      while (!camera_queue.empty() &&
-             camera_queue.at(0).timestamp < timestamp_imu_inC) {
-        auto rT0_1 = boost::posix_time::microsec_clock::local_time();
-        double update_dt =
-            100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
-        _app->feed_measurement_camera(camera_queue.at(0));
-        visualize();
-        camera_queue.pop_front();
-        auto rT0_2 = boost::posix_time::microsec_clock::local_time();
-        double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
-        PRINT_INFO(
-            BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET,
-            time_total, 1.0 / time_total, update_dt);
-      }
-    }
+  const double imu_timestamp = message.timestamp;
+  std::thread thread([this, imu_timestamp] {
+    process_camera_queue(imu_timestamp);
     thread_update_running = false;
   });
 
@@ -543,14 +563,121 @@ void ROS2Visualizer::callback_inertial(
   }
 }
 
+void ROS2Visualizer::process_camera_queue(double imu_timestamp) {
+  double lock_requested = queue_probe.now();
+  std::unique_lock<std::mutex> lck(camera_queue_mtx);
+  double lock_acquired = queue_probe.now();
+  double total_wait_ms = 0, total_hold_ms = 0;
+  size_t processed = 0;
+
+  // Report actual critical sections separately. worker.hold_ms is their sum.
+  auto unlock_queue = [&] {
+    QueueProbe::Row section;
+    section.kind = "queue_lock";
+    section.stamp_s = imu_timestamp;
+    section.depth = camera_queue.size() + camera_inflight;
+    section.steady_s = queue_probe.now();
+    section.wait_ms = 1000.0 * (lock_acquired - lock_requested);
+    section.hold_ms = 1000.0 * (section.steady_s - lock_acquired);
+    total_wait_ms += section.wait_ms;
+    total_hold_ms += section.hold_ms;
+    lck.unlock();
+    queue_probe.add(section);
+  };
+  auto lock_queue = [&] {
+    lock_requested = queue_probe.now();
+    lck.lock();
+    lock_acquired = queue_probe.now();
+  };
+
+  std::map<int, bool> unique_cam_ids;
+  for (const auto &cam_msg : camera_queue)
+    unique_cam_ids[cam_msg.sensor_ids.at(0)] = true;
+  auto params = _app->get_params();
+  const size_t num_unique_cameras = (params.state_options.num_cameras == 2)
+                                       ? 1 : params.state_options.num_cameras;
+
+  if (unique_cam_ids.size() == num_unique_cameras) {
+    // Freeze this trigger's IMU threshold and batch size in BOTH modes.
+    // New arrivals in C stay queued for a later IMU trigger. They must not
+    // extend this batch indefinitely or use a newer threshold than B.
+    const size_t batch_limit = camera_queue.size();
+    const double timestamp_imu_inC =
+        imu_timestamp - _app->get_state()->calib_dt_CAMtoIMU->value()(0);
+    while (processed < batch_limit && !camera_queue.empty() &&
+           camera_queue.front().timestamp < timestamp_imu_inC) {
+      auto rT0_1 = boost::posix_time::microsec_clock::local_time();
+      // Own the vectors and cv::Mat references before removing the queue entry.
+      // Pixels were already cloned in the camera callback; no new pixel copy.
+      const ov_core::CameraData current = camera_queue.front();
+      QueueProbe::Row frame;
+      frame.kind = "frame";
+      frame.stamp_s = current.timestamp;
+      frame.camera = static_cast<int>(current.sensor_ids.at(0));
+      frame.depth = camera_queue.size() + camera_inflight;
+      frame.residence_ms = queue_probe.take(frame.stamp_s, frame.camera);
+      const double age_sampled = queue_probe.now();
+      frame.imu_lead_ms = 1000.0 * (timestamp_imu_inC - frame.stamp_s);
+
+      if (short_camera_queue_lock) {
+        camera_queue.pop_front();
+        camera_inflight = 1; // Protected by camera_queue_mtx, like the deque.
+        unlock_queue();
+      }
+
+      const double filter_start = queue_probe.now();
+      frame.residence_ms += 1000.0 * (filter_start - age_sampled);
+      _app->feed_measurement_camera(current);
+      const double filter_end = queue_probe.now();
+      visualize();
+      const double visualize_end = queue_probe.now();
+
+      ++processed;
+      frame.steady_s = visualize_end;
+      frame.filter_ms = 1000.0 * (filter_end - filter_start);
+      frame.visualize_ms = 1000.0 * (visualize_end - filter_end);
+      queue_probe.add(frame);
+      auto rT0_2 = boost::posix_time::microsec_clock::local_time();
+      const double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
+      PRINT_INFO(
+          BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET,
+          time_total, 1.0 / time_total, frame.imu_lead_ms);
+      if (short_camera_queue_lock) {
+        lock_queue();
+        camera_inflight = 0;
+      } else {
+        camera_queue.pop_front();
+      }
+    }
+  }
+  QueueProbe::Row worker;
+  worker.kind = "worker";
+  worker.stamp_s = imu_timestamp;
+  worker.depth = camera_queue.size() + camera_inflight;
+  worker.processed = processed;
+  unlock_queue();
+  worker.steady_s = queue_probe.now();
+  worker.wait_ms = total_wait_ms;
+  worker.hold_ms = total_hold_ms;
+  queue_probe.add(worker);
+}
+
 void ROS2Visualizer::callback_monocular(
     const sensor_msgs::msg::Image::SharedPtr msg0, int cam_id0) {
+
+  const double callback_started = queue_probe.now();
 
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
   DataType time_delta = 1.0 / _app->get_params().track_frequency;
   if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() &&
       timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
+    QueueProbe::Row skipped;
+    skipped.kind = "throttle";
+    skipped.steady_s = queue_probe.now();
+    skipped.stamp_s = timestamp;
+    skipped.camera = cam_id0;
+    queue_probe.add(skipped);
     return;
   }
   camera_last_timestamp[cam_id0] = timestamp;
@@ -581,9 +708,24 @@ void ROS2Visualizer::callback_monocular(
   }
 
   // append it to our queue of images
-  std::lock_guard<std::mutex> lck(camera_queue_mtx);
+  const double lock_requested = queue_probe.now();
+  std::unique_lock<std::mutex> lck(camera_queue_mtx);
+  const double lock_acquired = queue_probe.now();
   camera_queue.push_back(message);
   std::sort(camera_queue.begin(), camera_queue.end());
+  queue_probe.queued(message.timestamp, cam_id0);
+  QueueProbe::Row queued;
+  queued.kind = "enqueue";
+  queued.stamp_s = message.timestamp;
+  queued.camera = cam_id0;
+  queued.depth = camera_queue.size() + camera_inflight;
+  const double lock_released = queue_probe.now();
+  lck.unlock();
+  queued.steady_s = lock_released;
+  queued.wait_ms = 1000.0 * (lock_acquired - lock_requested);
+  queued.hold_ms = 1000.0 * (lock_released - lock_acquired);
+  queued.prepare_ms = 1000.0 * (lock_requested - callback_started);
+  queue_probe.add(queued);
 }
 
 void ROS2Visualizer::callback_stereo(
@@ -591,11 +733,19 @@ void ROS2Visualizer::callback_stereo(
     const sensor_msgs::msg::Image::ConstSharedPtr msg1, int cam_id0,
     int cam_id1) {
 
+  const double callback_started = queue_probe.now();
+
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
   double time_delta = 1.0 / _app->get_params().track_frequency;
   if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() &&
       timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
+    QueueProbe::Row skipped;
+    skipped.kind = "throttle";
+    skipped.steady_s = queue_probe.now();
+    skipped.stamp_s = timestamp;
+    skipped.camera = cam_id0;
+    queue_probe.add(skipped);
     return;
   }
   camera_last_timestamp[cam_id0] = timestamp;
@@ -642,9 +792,57 @@ void ROS2Visualizer::callback_stereo(
   }
 
   // append it to our queue of images
-  std::lock_guard<std::mutex> lck(camera_queue_mtx);
+  const double lock_requested = queue_probe.now();
+  std::unique_lock<std::mutex> lck(camera_queue_mtx);
+  const double lock_acquired = queue_probe.now();
   camera_queue.push_back(message);
   std::sort(camera_queue.begin(), camera_queue.end());
+  queue_probe.queued(message.timestamp, cam_id0);
+  QueueProbe::Row queued;
+  queued.kind = "enqueue";
+  queued.stamp_s = message.timestamp;
+  queued.camera = cam_id0;
+  queued.depth = camera_queue.size() + camera_inflight;
+  const double lock_released = queue_probe.now();
+  lck.unlock();
+  queued.steady_s = lock_released;
+  queued.wait_ms = 1000.0 * (lock_acquired - lock_requested);
+  queued.hold_ms = 1000.0 * (lock_released - lock_acquired);
+  queued.prepare_ms = 1000.0 * (lock_requested - callback_started);
+  queue_probe.add(queued);
+}
+
+void ROS2Visualizer::publish_aruco_poses() {
+  const auto batches = _app->consume_aruco_pose_batches();
+  for (const auto &batch : batches) {
+    for (const auto &observation : batch.poses) {
+      ov_srvins::msg::ArucoTagPose message;
+      message.id = observation.tag_id;
+      message.camera_id = static_cast<uint32_t>(observation.camera_id);
+      message.pose.header.frame_id = "imu"; // Same frame as the existing TF tree.
+      message.pose.header.stamp =
+          ROSVisualizerHelper::get_time_from_seconds(observation.imu_timestamp);
+      auto &pose = message.pose.pose.pose;
+      pose.position.x = observation.t_I_T[0];
+      pose.position.y = observation.t_I_T[1];
+      pose.position.z = observation.t_I_T[2];
+      Eigen::Matrix3d rotation;
+      for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+          rotation(r, c) = observation.R_I_T(r, c);
+      // Standard Hamilton quaternion from the tag-to-IMU rotation matrix.
+      // This is not a JPL state quaternion and must not be transposed again.
+      Eigen::Quaterniond quaternion(rotation);
+      quaternion.normalize();
+      pose.orientation.x = quaternion.x();
+      pose.orientation.y = quaternion.y();
+      pose.orientation.z = quaternion.z();
+      pose.orientation.w = quaternion.w();
+      message.pose.pose.covariance = observation.covariance;
+      message.reprojection_error_px = observation.reprojection_error_px;
+      pub_aruco_tag_pose->publish(message);
+    }
+  }
 }
 
 void ROS2Visualizer::publish_state() {

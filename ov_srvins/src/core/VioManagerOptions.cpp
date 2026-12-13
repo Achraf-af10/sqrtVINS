@@ -282,6 +282,16 @@ void VioManagerOptions::print_and_load_trackers(
     parser->parse_config("use_stereo", use_stereo);
     parser->parse_config("use_klt", use_klt);
     parser->parse_config("use_aruco", use_aruco);
+    parser->parse_config("aruco_native_refine", aruco_native_refine, false);
+    parser->parse_config("aruco_pose_enabled", aruco_pose_options.enabled, false);
+    parser->parse_config("aruco_pose_frequency", aruco_pose_options.frequency_hz, false);
+    parser->parse_config("aruco_tag_size_m", aruco_pose_options.tag_size_m, false);
+    parser->parse_config("aruco_pose_ids", aruco_pose_options.allowed_ids, false);
+    parser->parse_config("aruco_pose_corner_sigma_px", aruco_pose_options.corner_sigma_px, false);
+    parser->parse_config("aruco_pose_max_reprojection_error_px",
+                         aruco_pose_options.max_reprojection_error_px, false);
+    parser->parse_config("aruco_pose_min_second_solution_gap_px",
+                         aruco_pose_options.min_second_solution_gap_px, false);
     parser->parse_config("downsize_aruco", downsize_aruco);
     parser->parse_config("downsample_cameras", downsample_cameras);
     parser->parse_config("num_opencv_threads", num_opencv_threads);
@@ -317,6 +327,18 @@ void VioManagerOptions::print_and_load_trackers(
   PRINT_DEBUG("  - use_stereo: %d\n", use_stereo);
   PRINT_DEBUG("  - use_klt: %d\n", use_klt);
   PRINT_DEBUG("  - use_aruco: %d\n", use_aruco);
+  PRINT_DEBUG("  - aruco_native_refine: %d\n", aruco_native_refine);
+  PRINT_DEBUG("  - aruco metric pose: %d, %.3f Hz/camera, tag %.4f m\n",
+              aruco_pose_options.enabled, aruco_pose_options.frequency_hz,
+              aruco_pose_options.tag_size_m);
+  std::ostringstream aruco_ids;
+  for (int id : aruco_pose_options.allowed_ids)
+    aruco_ids << id << " ";
+  PRINT_DEBUG("  - aruco metric pose IDs: %s\n", aruco_ids.str().c_str());
+  PRINT_DEBUG("  - aruco pose pixel sigma/max error/solution gap: %.3f / %.3f / %.3f\n",
+              aruco_pose_options.corner_sigma_px,
+              aruco_pose_options.max_reprojection_error_px,
+              aruco_pose_options.min_second_solution_gap_px);
   PRINT_DEBUG("  - downsize aruco: %d\n", downsize_aruco);
   PRINT_DEBUG("  - downsize cameras: %d\n", downsample_cameras);
   PRINT_DEBUG("  - num opencv threads: %d\n", num_opencv_threads);

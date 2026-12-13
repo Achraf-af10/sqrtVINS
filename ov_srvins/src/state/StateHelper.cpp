@@ -28,6 +28,7 @@
 
 
 #include "StateHelper.h"
+#include "utils/ArucoFeatureId.h"
 
 #include "state/State.h"
 #include "utils/Helper.h"
@@ -144,7 +145,7 @@ void StateHelper::marginalize_slam(std::shared_ptr<State> state) {
   auto it0 = state->features_SLAM.begin();
   while (it0 != state->features_SLAM.end()) {
     if ((*it0).second->should_marg &&
-        (int)(*it0).first > 4 * state->options.max_aruco_features) {
+        !ov_core::is_aruco_feature((*it0).first, state->options.max_aruco_features)) {
       state->state_to_marg_.push_back((*it0).second);
       it0 = state->features_SLAM.erase(it0);
       ct_marginalized++;

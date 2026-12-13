@@ -33,6 +33,9 @@
 #include <Eigen/Eigen>
 #include <boost/filesystem.hpp>
 #include <memory>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 #include <opencv2/opencv.hpp>
 
 #if ROS_AVAILABLE == 1
@@ -368,6 +371,27 @@ public:
     }
     parse_config_yaml(node_name, node_result, required);
   }
+  /// ROS2 integer-array parameters use int64_t, whereas OpenCV YAML uses int.
+  void parse_config(const std::string &node_name, std::vector<int> &node_result,
+                    bool required = true) {
+    if (node != nullptr && node->has_parameter(node_name)) {
+      std::vector<int64_t> values;
+      node->get_parameter<std::vector<int64_t>>(node_name, values);
+      std::vector<int> converted;
+      for (int64_t value : values) {
+        if (value < std::numeric_limits<int>::min() ||
+            value > std::numeric_limits<int>::max())
+          throw std::out_of_range("ROS integer array entry outside int range");
+        converted.push_back(static_cast<int>(value));
+      }
+      node_result = std::move(converted);
+      PRINT_INFO(GREEN "overriding node %s with integer array from ROS!\n" RESET,
+                 node_name.c_str());
+      return;
+    }
+    parse_config_yaml(node_name, node_result, required);
+  }
+
   /// For ROS2 we need to override the int since it seems to only support
   /// int64_t types
   /// https://docs.ros2.org/bouncy/api/rclcpp/classrclcpp_1_1_parameter.html

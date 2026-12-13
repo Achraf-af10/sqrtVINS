@@ -49,6 +49,7 @@
 #include "cam/CamRadtan.h"
 #include "feat/FeatureInitializerOptions.h"
 #include "track/TrackBase.h"
+#include "track/TrackAruco.h"
 #include "utils/DataType.h"
 #include "utils/colors.h"
 #include "utils/opencv_yaml_parse.h"
@@ -211,6 +212,12 @@ struct VioManagerOptions {
 
   /// If should extract aruco tags and estimate them
   bool use_aruco = true;
+
+  /// Independent metric tag output; does not throttle native ArUco tracking.
+  ov_core::ArucoPoseOptions aruco_pose_options;
+
+  /// Detector refinement, independent of the extra PnP-only refinement.
+  bool aruco_native_refine = ov_core::kDefaultArucoNativeRefine;
 
   /// Will half the resolution of the aruco tag image (will be faster)
   bool downsize_aruco = true;

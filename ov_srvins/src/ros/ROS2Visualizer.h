@@ -52,6 +52,10 @@
 #include <tf2/transform_datatypes.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <ov_srvins/msg/aruco_tag_pose.hpp>
+
+#include "QueueProbe.h"
+#include "CameraUpdateWorker.h"
 
 #include <atomic>
 #include <fstream>
@@ -103,6 +107,8 @@ public:
    */
   void setup_subscribers(std::shared_ptr<ov_core::YamlParser> parser);
 
+  ~ROS2Visualizer();
+
   /**
    * @brief Will visualize the system if we have new things
    */
@@ -134,6 +140,12 @@ public:
                        int cam_id0, int cam_id1);
 
 protected:
+  /// Same camera update body for legacy and persistent dispatchers.
+  void process_camera_queue(double imu_timestamp);
+
+  /// Publish fresh, already-converted tag observations, independently of VIO time.
+  void publish_aruco_poses();
+
   /// Publish the current state
   void publish_state();
 
@@ -156,6 +168,7 @@ protected:
   std::shared_ptr<Simulator> _sim;
 
   // Our publishers
+  rclcpp::Publisher<ov_srvins::msg::ArucoTagPose>::SharedPtr pub_aruco_tag_pose;
   image_transport::Publisher it_pub_tracks, it_pub_loop_img_depth,
       it_pub_loop_img_depth_color;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr
@@ -202,6 +215,7 @@ protected:
 
   // Thread atomics
   std::atomic<bool> thread_update_running;
+  std::unique_ptr<CameraUpdateWorker> camera_update_worker;
 
   /// Queue up camera measurements sorted by time and trigger once we have
   /// exactly one IMU measurement with timestamp newer than the camera
@@ -210,6 +224,11 @@ protected:
   /// drivers.
   std::deque<ov_core::CameraData> camera_queue;
   std::mutex camera_queue_mtx;
+  // Configuration fixed before subscriptions start. One stereo worker only.
+  bool short_camera_queue_lock = false;
+  size_t camera_inflight = 0; // Access only under camera_queue_mtx.
+  QueueProbe queue_probe;
+  rclcpp::TimerBase::SharedPtr queue_probe_timer;
 
   // Last camera message timestamps we have received (mapped by cam id)
   std::map<int, double> camera_last_timestamp;

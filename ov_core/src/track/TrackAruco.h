@@ -36,7 +36,57 @@
 
 #include "TrackBase.h"
 
+#include <array>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <vector>
+
 namespace ov_core {
+
+// Preserve the previous detector default when the new YAML key is absent.
+constexpr bool kDefaultArucoNativeRefine =
+    CV_MAJOR_VERSION > 4 || (CV_MAJOR_VERSION == 4 && CV_MINOR_VERSION >= 7);
+
+/** Settings for the optional, independent metric-pose output. Configure at
+ * construction, before starting the camera threads. These are C++ options;
+ * they are not ROS/YAML parameters until wired through VioManagerOptions. */
+struct ArucoPoseOptions {
+  bool enabled = true;
+  double frequency_hz = 5.0;
+  double tag_size_m = 0.180; // Outer black square, excluding the white margin.
+  std::vector<int> allowed_ids = {0, 1, 2, 3, 4, 5};
+  // Standard deviation in DETECTOR-image pixels. Scaled when pyrDown is used.
+  double corner_sigma_px = 1.0;
+  // Thresholds below are in the INPUT-image pixels, after restoring the scale.
+  double max_reprojection_error_px = 3.0;
+  double min_second_solution_gap_px = 0.5;
+};
+
+/** A tag pose in the camera OPTICAL frame: p_C = R_C_T * p_T + t_C_T.
+ * Tag origin is its centre; axes follow OpenCV's IPPE_SQUARE corner ordering.
+ * Covariance is row-major [dt_x, dt_y, dt_z, dtheta_x, dtheta_y, dtheta_z],
+ * with R' = Exp(dtheta) * R and t' = t + dt (camera axes, radians/metres).
+ * This is NOT a covariance of the Rodrigues vector or Euler angles.
+ * It assumes known calibration and tag size, independent corner noise and one
+ * selected pose solution; it does not include calibration/map uncertainty. */
+struct ArucoTagPose {
+  int tag_id = -1;
+  size_t camera_id = 0;
+  double timestamp = 0.0; // Camera timestamp, NOT wall time or IMU time.
+  cv::Matx33d R_C_T = cv::Matx33d::eye();
+  cv::Vec3d t_C_T = cv::Vec3d(0.0, 0.0, 0.0);
+  std::array<double, 36> covariance = {};
+  double reprojection_error_px = 0.0; // RMS Euclidean error per corner.
+};
+
+/** One selected image, including an empty list if no pose passed validation. */
+struct ArucoPoseBatch {
+  size_t camera_id = 0;
+  double timestamp = 0.0;
+  std::vector<ArucoTagPose> poses;
+};
 
 /**
  * @brief Tracking of OpenCV Aruoc tags.
@@ -47,9 +97,9 @@ namespace ov_core {
  * corners. Right now we hardcode the dictionary to be
  * `cv::aruco::DICT_6X6_1000`, so please generate tags in this family of tags.
  * You can generate these tags using an online utility:
- * https://chev.me/arucogen/ The actual size of the tags do not matter since we
- * do not recover the pose and instead just use this for re-detection and
- * tracking of the four corners of the tag.
+ * https://chev.me/arucogen/ The native filter tracks the four corners without
+ * requiring a tag size. The optional metric-pose output DOES require the true
+ * physical size and reuses the detections without changing native tracking.
  */
 class TrackAruco : public TrackBase {
 
@@ -58,31 +108,57 @@ public:
    * @brief Public constructor with configuration variables
    * @param cameras camera calibration object which has all camera intrinsics in
    * it
-   * @param numaruco the max id of the arucotags, we don't use any tags greater
-   * than this value even if we extract them
+   * @param numaruco number of reserved tag IDs; native IDs must be in
+   * [0, numaruco). Each tag uses four distinct internal corner IDs.
    * @param stereo if we should do stereo feature tracking or binocular
    * @param histmethod what type of histogram pre-processing should be done
    * (histogram eq?)
    * @param downsize we can scale the image by 1/2 to increase Aruco tag
    * extraction speed
+   * @param native_refine enable detector SUBPIX refinement on every image
    */
   explicit TrackAruco(
       std::unordered_map<size_t, std::shared_ptr<CamBase>> cameras,
-      int numaruco, bool stereo, HistogramMethod histmethod, bool downsize)
+      int numaruco, bool stereo, HistogramMethod histmethod, bool downsize,
+      const ArucoPoseOptions &pose_options = ArucoPoseOptions(),
+      bool native_refine = kDefaultArucoNativeRefine)
       : TrackBase(cameras, 0, numaruco, stereo, histmethod),
-        max_tag_id(numaruco), do_downsizing(downsize) {
+        tag_pose_options(pose_options), max_tag_id(numaruco),
+        do_downsizing(downsize) {
+    if (tag_pose_options.enabled &&
+        (!std::isfinite(tag_pose_options.frequency_hz) ||
+         tag_pose_options.frequency_hz <= 0.0 ||
+         !std::isfinite(tag_pose_options.tag_size_m) ||
+         tag_pose_options.tag_size_m <= 0.0 ||
+         !std::isfinite(tag_pose_options.corner_sigma_px) ||
+         tag_pose_options.corner_sigma_px <= 0.0 ||
+         !std::isfinite(tag_pose_options.max_reprojection_error_px) ||
+         tag_pose_options.max_reprojection_error_px <= 0.0 ||
+         !std::isfinite(tag_pose_options.min_second_solution_gap_px) ||
+         tag_pose_options.min_second_solution_gap_px < 0.0)) {
+      throw std::invalid_argument("Invalid ArucoPoseOptions");
+    }
+    for (int id : tag_pose_options.allowed_ids) {
+      if (id < 0 || id >= 1000)
+        throw std::invalid_argument("Tag ID outside DICT_6X6_1000");
+    }
+    // All keys exist before parallel camera processing; no concurrent inserts.
+    for (const auto &camera : cameras)
+      pose_timing.emplace(camera.first, PoseTiming());
 #if ENABLE_ARUCO_TAGS
 #if CV_MAJOR_VERSION > 4 || (CV_MAJOR_VERSION == 4 && CV_MINOR_VERSION >= 7)
     aruco_dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_6X6_1000);
-    aruco_params.cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
+    aruco_params.cornerRefinementMethod = native_refine
+        ? cv::aruco::CORNER_REFINE_SUBPIX : cv::aruco::CORNER_REFINE_NONE;
     aruco_detector = cv::aruco::ArucoDetector(aruco_dict, aruco_params);
 #else
     aruco_dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_6X6_1000);
     aruco_params = cv::aruco::DetectorParameters::create();
-    // NOTE: people with newer opencv might fail here
-    // aruco_params->cornerRefinementMethod =
-    // cv::aruco::CornerRefineMethod::CORNER_REFINE_SUBPIX;
+    aruco_params->cornerRefinementMethod = native_refine
+        ? cv::aruco::CORNER_REFINE_SUBPIX : cv::aruco::CORNER_REFINE_NONE;
 #endif
+    PRINT_INFO("[ARUCO-NATIVE] refinement=%s (detector image, every processed frame)\n",
+               native_refine ? "SUBPIX" : "NONE");
 #else
     PRINT_ERROR(
         RED "[ERROR]: you have not compiled with aruco tag support!!!\n" RESET);
@@ -95,6 +171,11 @@ public:
    * @param message Contains our timestamp, images, and camera ids
    */
   void feed_new_camera(const CameraData &message) override;
+
+  /** Drain the newest pending batch per camera, at most once. A slow reader
+   * loses intermediate batches instead of accumulating a stale queue.
+   * Safe to call from the ROS publisher thread. No ROS dependency here. */
+  std::vector<ArucoPoseBatch> consume_pose_batches();
 
 #if ENABLE_ARUCO_TAGS
   /**
@@ -120,7 +201,27 @@ protected:
    */
   void perform_tracking(double timestamp, const cv::Mat &imgin, size_t cam_id,
                         const cv::Mat &maskin);
+
+  void update_tag_poses(double timestamp, size_t cam_id,
+                        const cv::Mat &image, const cv::Mat &mask);
+  // Refine a private copy in tracker-input pixels; never change native tracks.
+  bool refine_pose_corners(const cv::Mat &image, const cv::Mat &mask,
+                           const std::vector<cv::Point2f> &detected,
+                           std::vector<cv::Point2f> &refined) const;
+  bool estimate_tag_pose(int tag_id, double timestamp, size_t cam_id,
+                         const std::vector<cv::Point2f> &image_corners,
+                         ArucoTagPose &pose);
 #endif
+
+  struct PoseTiming {
+    double last_image = std::numeric_limits<double>::quiet_NaN();
+    double last_attempt = std::numeric_limits<double>::quiet_NaN();
+  };
+  const ArucoPoseOptions tag_pose_options;
+  // Access each camera's timing only under its existing mtx_feeds lock.
+  std::map<size_t, PoseTiming> pose_timing;
+  std::mutex pose_results_mutex;
+  std::map<size_t, ArucoPoseBatch> pending_pose_batches;
 
   // Max tag ID we should extract from (i.e., number of aruco tags starting from
   // zero)
